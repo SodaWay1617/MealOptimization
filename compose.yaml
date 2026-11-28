@@ -9,9 +9,13 @@ services:
     environment:
       PLANS_DIR: /plans
     volumes:
+      - shopping-settings:/app/settings
       - type: bind
         source: ${MEAL_RECIPES_DIR:-./Пример базы/Рецепты}
         target: /recipes
       - type: bind
         source: ${MEAL_PLANS_DIR:-./Пример базы/Планы питания}
         target: /plans
+
+volumes:
+  shopping-settings:

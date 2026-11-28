@@ -5,6 +5,7 @@ import { Nutrition, RecipeAssistant } from './RecipeAssistant.jsx';
 import { RecipeForm } from './RecipeForm.jsx';
 import { MealPlan } from './MealPlan.jsx';
 import { ShoppingPreferences } from './ShoppingPreferences.jsx';
+import { loadPreferences } from './shoppingPreferences.js';
 import { PlanningTags } from './PlanningTags.jsx';
 import './styles.css';
 
@@ -345,4 +346,31 @@ function App() {
   );
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+function AppWithSettings() {
+  const [status, setStatus] = useState('loading');
+  const [saveError, setSaveError] = useState(false);
+
+  function load() {
+    setStatus('loading');
+    loadPreferences().then(() => setStatus('ready'), () => setStatus('error'));
+  }
+
+  useEffect(load, []);
+  useEffect(() => {
+    const showError = () => setSaveError(true);
+    window.addEventListener('shopping-settings-save-error', showError);
+    return () => window.removeEventListener('shopping-settings-save-error', showError);
+  }, []);
+
+  if (status === 'loading') return <p role="status">Загружаем настройки покупок…</p>;
+  if (status === 'error') return <div role="alert">
+    <p>Не удалось загрузить настройки покупок.</p>
+    <button onClick={load}>Повторить</button>
+  </div>;
+  return <>
+    {saveError && <p role="alert">Не удалось сохранить изменение настроек покупок. Повторите его.</p>}
+    <App />
+  </>;
+}
+
+createRoot(document.getElementById('root')).render(<AppWithSettings />);

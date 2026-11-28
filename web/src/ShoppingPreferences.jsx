@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { ingredientKey, readPreference, shops, writePreference } from './shoppingPreferences.js';
 
 export function ShoppingPreferences({ recipes }) {
-  const [store, setStore] = useState(() => readPreference('shopping-context', {}).store ?? 'lenta');
+  const [store, setStore] = useState(() => readPreference('preferences-store', readPreference('shopping-context', {}).store ?? 'lenta'));
   const [rules, setRules] = useState(() => readPreference('shopping-rules', ''));
   const [links, setLinks] = useState(() => readPreference('shopping-links', {}));
   const [query, setQuery] = useState('');
@@ -36,7 +36,11 @@ export function ShoppingPreferences({ recipes }) {
       <legend>Приоритетные товары</legend>
       <p>Укажите до трёх ссылок в порядке предпочтения. Список ингредиентов отсортирован по числу рецептов.</p>
       <div className="plan-fields">
-        <label>Магазин<select value={store} onChange={(event) => { setStore(event.target.value); setSelected(''); }}>
+        <label>Магазин<select value={store} onChange={(event) => {
+          setStore(event.target.value);
+          setSelected('');
+          writePreference('preferences-store', event.target.value);
+        }}>
           {shops.map((shop) => <option key={shop.id} value={shop.id}>{shop.name}</option>)}
         </select></label>
         <label>Поиск ингредиента<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
@@ -51,7 +55,7 @@ export function ShoppingPreferences({ recipes }) {
         <input type="url" maxLength={1500} value={links[store]?.[selected]?.[index] ?? ''}
           onChange={(event) => changeLink(index, event.target.value)} placeholder="Ссылка на товар в магазине" />
       </label>)}
-      <small>Изменения сохраняются в этом браузере.</small>
+      <small>Изменения сохраняются автоматически в приложении.</small>
     </fieldset>
   </section>;
 }

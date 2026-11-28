@@ -6,6 +6,7 @@ from statistics import mean
 from urllib.parse import urlsplit
 
 from app.web.stores import StoreError
+from app.shopping.aggregate import ingredient_key
 
 
 PACKAGE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(кг|мл|шт|г|л)\b", re.I)
@@ -57,6 +58,9 @@ def estimate_portion(store, ingredients, context, links=None):
         line = {"index": position, "name": name, "rub": None}
         replacement = replacements.get(position)
         query = re.sub(r"\([^)]*\)|\b(сырой|сырая|сырое|свежий|свежая|свежее)\b", "", name, flags=re.I).strip() or name
+        canonical = ingredient_key(query)
+        if canonical in ("томаты", "томаты черри"):
+            query = canonical
         try:
             if replacement:
                 line["link"] = replacement[0]
@@ -67,8 +71,10 @@ def estimate_portion(store, ingredients, context, links=None):
         except StoreError:
             return dict(line, reason="unavailable")
         hint = re.search(r"[а-яёa-z]{3,}", query.casefold())
-        matches = [product for product in products
-                   if replacement or not hint or hint[0][:4] in product["name"].casefold()]
+        matches = [product for product in products if replacement or (
+            (not hint or hint[0][:4] in product["name"].casefold())
+            and (query != "томаты черри" or "черри" in product["name"].casefold())
+        )]
         if not matches:
             return dict(line, reason="not_found")
         priced = [product for product in matches if type(product.get("price")) in (int, float) and product["price"] > 0]

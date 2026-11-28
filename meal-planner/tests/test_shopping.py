@@ -30,6 +30,14 @@ def _recipe(title: str, category: str, ingredients):
 
 
 class ShoppingAggregationTests(unittest.TestCase):
+    def test_merges_honey_spellings(self) -> None:
+        recipes = [
+            _recipe("A", "breakfast", [{"name": "мёд", "amount": 10, "unit": "г"}]),
+            _recipe("B", "breakfast", [{"name": "мед", "amount": 15, "unit": "г"}]),
+        ]
+        totals = [(item.name, item.unit, item.amount) for item in aggregate_ingredients(recipes).totals]
+        self.assertEqual(totals, [("мед", "г", 25)])
+
     def test_merges_chicken_egg_aliases_without_merging_other_eggs(self) -> None:
         recipes = [
             _recipe("A", "breakfast", [{"name": "яйца", "amount": 2, "unit": "шт"}]),
@@ -106,7 +114,7 @@ class ShoppingAggregationTests(unittest.TestCase):
             {"name": "помидоры черри", "amount": 50, "unit": "г"},
         ])
         totals = {item.name: item.amount for item in aggregate_ingredients([recipe]).totals}
-        self.assertEqual(totals, {"огурцы": 120, "помидоры": 120, "помидоры черри": 50})
+        self.assertEqual(totals, {"огурцы": 120, "томаты": 120, "томаты черри": 50})
 
 
 if __name__ == "__main__":

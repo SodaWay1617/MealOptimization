@@ -1,12 +1,12 @@
 from dataclasses import asdict
-from datetime import date
+from datetime import date, timedelta
+from itertools import count, groupby
 import json
 import re
 from random import sample
 from urllib.parse import quote
-from uuid import uuid4
 
-from app.shopping.aggregate import aggregate_ingredients, ingredient_key
+from app.shopping.aggregate import aggregate_ingredients, ingredient_key, group_shopping_list_by_section, ShoppingAmount, ShoppingList
 from app.sync.store import StoredRecipe
 from app.web.recipe_tags import TAGS
 
@@ -177,22 +177,25 @@ def assemble(recipes, payload):
         stocked = item.get("stocked") is True
         price = recipe.get("portionPrice")
         cost = round(price["rub"] * portions, 2) if price and price["rub"] is not None else None
-        plan.append({"id": recipe_id, "title": recipe["title"], "category": recipe["category"],
+        entry = {"id": recipe_id, "title": recipe["title"], "category": recipe["category"],
                      "days": duration, "people": people, "portions": portions, "stocked": stocked,
-                     "costRub": cost, "portionPrice": price})
-        if stocked:
-            continue
+                     "costRub": cost, "portionPrice": price, "ingredients": []}
+        plan.append(entry)
         if not recipe["servings"] or not recipe["ingredients"]:
-            manual.append(recipe["title"])
+            if not stocked:
+                manual.append(recipe["title"])
             continue
         ingredients = [
             {**product, "amount": product["amount"] * portions / recipe["servings"]
              if product["amount"] is not None else None}
             for product in recipe["ingredients"]
-            if ingredient_key(product["name"]) not in excluded
         ]
+        entry["ingredients"] = ingredients
+        if stocked:
+            continue
         scaled.append(StoredRecipe(recipe_id, "", recipe["category"], 1,
-                                  {"title": recipe["title"], "ingredients": ingredients}, 0))
+                                  {"title": recipe["title"], "ingredients": [product for product in ingredients
+                                   if ingredient_key(product["name"]) not in excluded]}, 0))
     shopping = asdict(aggregate_ingredients(scaled))
     costs = [entry["costRub"] for entry in plan if entry["costRub"] is not None]
     return {"start": start, "end": end, "days": days, "entries": plan, "shopping": shopping,
@@ -200,22 +203,79 @@ def assemble(recipes, payload):
             "costPartial": any(entry["costRub"] is None or entry["portionPrice"]["missing"] for entry in plan)}
 
 
-def save_plan(plan, plans_dir):
+CATEGORY_LABELS = {"breakfast": "Завтрак", "salad": "Салат", "soup": "Суп", "main": "Второе",
+                   "snack": "Перекус", "drink": "Напиток"}
+WEEKDAYS = ("Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье")
+SHOPPING_SECTIONS = {"produce": "Овощи, фрукты и зелень", "meat": "Мясо и птица", "fish": "Рыба",
+                     "dairy": "Молочные продукты и яйца", "pantry": "Бакалея", "bakery": "Хлеб",
+                     "beverages": "Напитки", "other": "Прочее"}
+
+
+def recipe_link(entry):
+    link = "../../" + quote("Рецепты/" + entry["id"], safe="/")
+    title = entry["title"].replace("[", "\\[").replace("]", "\\]")
+    return f"[{title}]({link})"
+
+
+def menu_lines(entries, start, days):
+    schedule = [[] for _ in range(days)]
+    offsets = {}
+    order = {category: index for index, category in enumerate(CATEGORY_LABELS)}
+    for entry in sorted(entries, key=lambda item: order.get(item["category"], len(order))):
+        category = entry["category"]
+        offset = offsets.get(category, 0)
+        for index in range(offset, offset + entry["days"]):
+            schedule[index % days].append(entry)
+        offsets[category] = offset + entry["days"]
+    lines = []
+    first = date.fromisoformat(start)
+    for menu, group in groupby(enumerate(schedule), key=lambda item: item[1]):
+        dates = [first + timedelta(days=index) for index, _ in group]
+        heading = " / ".join(f"{WEEKDAYS[day.weekday()]} {day:%d.%m}" for day in dates)
+        lines.extend((f"### {heading}", ""))
+        lines.extend(f'- {recipe_link(entry)} · {entry["people"]} чел.' for entry in menu)
+        if not menu:
+            lines.append("Блюда не запланированы.")
+        lines.append("")
+    return lines
+
+
+def save_plan(plan, plans_dir, ingredient_sections=None, cart=None):
     if not plan["entries"]:
         raise ValueError("Добавьте хотя бы одно блюдо.")
-    label = f'{plan["start"]} — {plan["end"]}'
-    lines = [f"# План питания · {label}", "", "## Меню", ""]
+    start, end, days = period(plan)
+    interval = f"{start} — {end}"
+    month_dir = plans_dir / date.fromisoformat(start).strftime("%m.%y")
+    if not month_dir.resolve().is_relative_to(plans_dir.resolve()):
+        raise ValueError("Папка месяца находится за пределами планов питания.")
+    lines = [f"# План питания на {days} дн.", "", f"**Период:** {interval}", "", "## Меню", ""]
+    lines.extend(menu_lines(plan["entries"], start, days))
+    lines.extend(("## Расчёт по блюдам", ""))
     for entry in plan["entries"]:
-        link = "../" + quote("Рецепты/" + entry["id"], safe="/")
-        title = entry["title"].replace("[", "\\[").replace("]", "\\]")
-        stocked = " · продукты дома" if entry["stocked"] else ""
-        lines.append(f'- [{title}]({link}) — {entry["portions"]} порц. ({entry["days"]} дн. × {entry["people"]} чел.){stocked}')
-    if plan["costRub"] is not None:
-        partial = " (частичная)" if plan["costPartial"] else ""
-        lines.extend(("", f"Оценка стоимости меню по сохранённым ценам Ленты: {plan['costRub']:.2f} ₽{partial}."))
-    lines.extend(("", "## Список покупок", ""))
-    for item in plan["shopping"]["totals"]:
-        lines.append(f'- [ ] {item["name"]} — {item["amount"]:g} {item["unit"]}')
+        category = CATEGORY_LABELS.get(entry["category"], "Блюдо")
+        lines.extend((f"### {category} — {recipe_link(entry)}", "",
+                      f'**{entry["portions"]} порц.** · {entry["days"]} дн. × {entry["people"]} чел.', ""))
+        if entry["stocked"]:
+            lines.extend(("Все продукты есть дома.", ""))
+        for item in entry["ingredients"]:
+            amount, unit = item["amount"], item["unit"]
+            quantity = f"**{amount:g} {unit}**" if amount is not None else (
+                "по вкусу" if unit == "по вкусу" else "уточнить количество")
+            lines.append(f'- {item["name"]} — {quantity}')
+        if not entry["ingredients"] and not entry["stocked"]:
+            lines.append("Требуется ручной расчёт.")
+        lines.append("")
+    lines.extend(("## Общий список покупок", ""))
+    shopping = ShoppingList([ShoppingAmount(**item) for item in plan["shopping"]["totals"]], [], [])
+    grouped = group_shopping_list_by_section(shopping, ingredient_sections or {}).totals_by_section
+    for section in sorted(grouped, key=lambda name: list(SHOPPING_SECTIONS).index(name)
+                          if name in SHOPPING_SECTIONS else len(SHOPPING_SECTIONS)):
+        title = SHOPPING_SECTIONS.get(section, section)
+        lines.extend((f"### {title}", ""))
+        lines.extend(f'- [ ] {item.name} — **{item.amount:g} {item.unit}**' for item in grouped[section])
+        lines.append("")
+    if plan["shopping"]["null_amounts"] or plan["shopping"]["to_taste"]:
+        lines.extend(("### Без точного количества", ""))
     for key, label in (("null_amounts", "уточнить количество"), ("to_taste", "по вкусу")):
         for item in plan["shopping"][key]:
             lines.append(f'- [ ] {item["name"]} — {label} ({item["source_recipe"]})')
@@ -223,8 +283,28 @@ def save_plan(plan, plans_dir):
         lines.extend(("", "### Требуется ручной расчёт", "", *(f"- {title}" for title in plan["manual"])))
     if plan["pantry"]:
         lines.extend(("", "### Продукты дома", "", *(f"- {item}" for item in plan["pantry"])))
-    plans_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"План питания {label} — {uuid4().hex[:6]}.md"
-    with (plans_dir / filename).open("x", encoding="utf-8") as note:
-        note.write("\n".join(lines) + "\n")
-    return filename
+    if not any(plan["shopping"].values()) and not plan["manual"]:
+        lines.append("Покупки не требуются.")
+    lines.extend(("", "## Стоимость", ""))
+    for entry in plan["entries"]:
+        if entry["costRub"] is not None:
+            partial = " (частичная оценка)" if entry["portionPrice"]["missing"] else ""
+            lines.append(f'- {entry["title"]} — **{entry["costRub"]:.2f} ₽**{partial}')
+    if plan["costRub"] is not None:
+        partial = " (частичная оценка)" if plan["costPartial"] else ""
+        lines.extend(("", f"**Оценка меню по ценам рецептов: {plan['costRub']:.2f} ₽**{partial}."))
+    if cart:
+        qualifier = " (частичная)" if cart["partial"] else ""
+        lines.extend(("", f'**Стоимость выбранных товаров в {cart["store"]}: {cart["subtotal"]:.2f} ₽**{qualifier}.',
+                      "Сумма по ценам магазина на момент подбора, без доставки и персональных скидок."))
+    month_dir.mkdir(parents=True, exist_ok=True)
+    body = "\n".join(lines) + "\n"
+    for number in count(1):
+        suffix = f" ({number})" if number > 1 else ""
+        path = month_dir / f"План питания {interval}{suffix}.md"
+        try:
+            with path.open("x", encoding="utf-8") as note:
+                note.write(body)
+        except FileExistsError:
+            continue
+        return path.relative_to(plans_dir).as_posix()

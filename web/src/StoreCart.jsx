@@ -6,7 +6,8 @@ const rubles = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RU
 
 function storeQueries(name, alternatives = []) {
   const key = ingredientKey(name);
-  if (/^(помидор|помидоры|томат|томаты)$/.test(key)) return ['помидоры', 'томаты'];
+  if (/^(помидор|помидоры|томат|томаты)$/.test(key)) return ['томаты', 'помидоры'];
+  if (/^(помидор|помидоры|томат|томаты) черри$/.test(key)) return ['томаты черри', 'помидоры черри'];
   if (/^(огурец|огурцы)$/.test(key)) return ['огурцы'];
   return [...new Set([...alternatives.slice(0, 2), key])];
 }
@@ -22,8 +23,9 @@ function quantityFor(ingredient, product) {
   const required = units[ingredient.unit];
   if (!required) return '';
   const amount = ingredient.amount * required[1];
-  if (product.unit === 'quanta' && required[0] === 'г' && product.limit.step === 1) {
-    return Math.max(product.limit.min, Math.ceil(amount / product.weightGrams - 1e-10));
+  if (product.unit === 'quanta' && required[0] === 'г') {
+    const { min, step } = product.limit;
+    return Math.max(Math.ceil(min / step), Math.ceil(amount / product.weightGrams - 1e-10)) * step;
   }
   if (product.unit === 'кг' && required[0] === 'г') return Math.ceil(amount / 10) / 100;
   if (product.unit !== 'шт') return '';
@@ -36,11 +38,32 @@ function quantityFor(ingredient, product) {
   return packageSize > 0 ? Math.ceil(amount / packageSize - 1e-10) : '';
 }
 
-export function StoreCart({ items, send }) {
+function consolidateProducts(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    if (!groups.has(row.id)) groups.set(row.id, []);
+    groups.get(row.id).push(row);
+  }
+  return [...groups.values()].flatMap((group) => {
+    const [first] = group;
+    if (group.length === 1) return group;
+    const product = first.products.find((item) => item.id === first.id);
+    const unit = units[first.ingredient.unit]?.[0];
+    if (!unit || !group.every((row) => !row.quantityEdited && units[row.ingredient.unit]?.[0] === unit
+      && Number(row.q) === quantityFor(row.ingredient, product))) return group;
+    const amount = group.reduce((sum, row) => sum + row.ingredient.amount * units[row.ingredient.unit][1], 0);
+    const ingredient = { ...first.ingredient, amount, unit };
+    const q = quantityFor(ingredient, product);
+    return q === '' ? group : [{ ...first, ingredient, q }];
+  });
+}
+
+export function StoreCart({ items, send, onSummary }) {
   const [initialContext] = useState(() => readPreference('shopping-context', {}));
   const [store, setStore] = useState(initialContext.store ?? 'vkusvill');
   const [rows, setRows] = useState([]);
   const [pending, setPending] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   const [error, setError] = useState('');
   const [link, setLink] = useState('');
   const [address, setAddress] = useState(initialContext.address ?? '');
@@ -94,16 +117,24 @@ export function StoreCart({ items, send }) {
       && (!product.limit || q <= product.limit.max);
   }
 
+  async function resolveProduct(product) {
+    if (!isLenta || product.unit) return product;
+    const result = await send(store, 'details', { id: product.id, ...context });
+    return { ...product, ...result.product };
+  }
+
   async function findProducts(row, queries = storeQueries(row.query), reviewAll = false) {
     try {
       const collected = new Map();
       const word = ingredientKey(row.query).match(/[а-яёa-z]{3,}/i)?.[0];
       const root = /^(помид|томат)/.test(word ?? '') ? /помид|томат/ : word?.slice(0, 4);
       const plainVegetable = /^(помидор|помидоры|томат|томаты|огурец|огурцы)$/.test(ingredientKey(row.query));
+      const cherryTomatoes = /^(помидор|помидоры|томат|томаты) черри$/.test(ingredientKey(row.query));
       function matches(product) {
         const name = ingredientKey(product.name);
         return root && (typeof root === 'string' ? name.includes(root) : root.test(name))
           && (!plainVegetable || !/марин|сол[её]н|консерв|в собственном соку|соус|паста|семен/.test(name))
+          && (!cherryTomatoes || name.includes('черри'))
           && (!word.startsWith('кабач') || !/семен|икра|рассад/.test(name)) && isCompatible(row, product);
       }
       for (const [position, query] of queries.entries()) {
@@ -116,8 +147,9 @@ export function StoreCart({ items, send }) {
           (product.preferred && isCompatible(row, product)) || matches(product))) break;
       }
       const products = [...collected.values()].slice(0, 16);
-      const suggested = products.find((product) => product.preferred && isCompatible(row, product))
-        ?? products.find(matches);
+      const suggested = reviewAll ? undefined : (
+        products.find((product) => product.preferred && isCompatible(row, product)) ?? products.find(matches)
+      );
       return { products, id: suggested?.id ?? '', q: suggested ? quantityFor(row.ingredient, suggested) : '', error: '' };
     } catch (failure) {
       return { products: [], id: '', q: '', error: failure.message };
@@ -148,6 +180,7 @@ export function StoreCart({ items, send }) {
         }
       }));
       if (ai && found.length) {
+        setReviewing(true);
         const { ids } = await send(store, 'ai-rank', {
           rules, instruction, rows: found.map((row) => ({
             ingredient: row.ingredient,
@@ -158,14 +191,31 @@ export function StoreCart({ items, send }) {
             })),
           })),
         });
-        found.forEach((row, index) => {
-          const chosen = row.products.find((product) => product.id === ids[index]);
-          update(index, { id: chosen?.id ?? '', q: chosen ? quantityFor(row.ingredient, chosen) : '' });
-        });
+        const details = new Map();
+        for (let offset = 0; offset < found.length; offset += 3) {
+          await Promise.all(found.slice(offset, offset + 3).map(async (row, position) => {
+            const index = offset + position;
+            const chosen = row.products.find((product) => product.id === ids[index]);
+            if (!chosen) return;
+            try {
+              if (!details.has(chosen.id)) details.set(chosen.id, resolveProduct(chosen));
+              const resolved = await details.get(chosen.id);
+              const q = quantityFor(row.ingredient, resolved);
+              update(index, {
+                id: resolved.id, q, quantityEdited: false,
+                products: row.products.map((product) => product.id === resolved.id ? resolved : product),
+                error: isCompatible(row, resolved) ? '' : 'Проверьте фасовку, остаток и количество товара.',
+              });
+            } catch (failure) {
+              update(index, { error: failure.message });
+            }
+          }));
+        }
       }
     } catch (failure) {
       setError(failure.message);
     } finally {
+      setReviewing(false);
       setPending(false);
     }
   }
@@ -186,12 +236,11 @@ export function StoreCart({ items, send }) {
     const row = rows[index];
     const product = row.products.find((item) => item.id === id);
     if (!product) return update(index, { id: '', q: '', error: '' });
-    if (!isLenta || product.unit) return update(index, { id, q: quantityFor(row.ingredient, product), error: '' });
+    if (!isLenta || product.unit) return update(index, { id, q: quantityFor(row.ingredient, product), quantityEdited: false, error: '' });
     setPending(true);
     try {
-      const result = await send(store, 'details', { id, ...context });
-      const resolved = { ...product, ...result.product };
-      update(index, { id, q: quantityFor(row.ingredient, resolved), error: '',
+      const resolved = await resolveProduct(product);
+      update(index, { id, q: quantityFor(row.ingredient, resolved), quantityEdited: false, error: '',
         products: row.products.map((item) => item.id === id ? resolved : item) });
     } catch (failure) {
       update(index, { error: failure.message });
@@ -209,16 +258,30 @@ export function StoreCart({ items, send }) {
       && quantity <= (limit?.max ?? 1000000) && quantity % (limit?.step ?? 1) === 0;
   });
   const invalid = rows.some((row) => row.id && !selected.includes(row));
-  const costs = isLenta ? selected.map(lineCost) : [];
+  const cartRows = isLenta ? consolidateProducts(selected) : selected;
+  const costs = isLenta ? cartRows.map(lineCost) : [];
   const priced = costs.filter((cost) => cost != null);
   const subtotal = priced.reduce((sum, cost) => sum + cost, 0) / 100;
+  const cartQuantities = new Map();
+  for (const row of cartRows) cartQuantities.set(row.id, (cartQuantities.get(row.id) ?? 0) + Number(row.q));
+  const exceedsStock = isLenta && cartRows.some((row) => {
+    const product = row.products.find((item) => item.id === row.id);
+    const quantity = cartQuantities.get(row.id);
+    return quantity > (product.stock ?? Infinity) || quantity > (product.limit?.max ?? Infinity);
+  });
+  const hasSubtotal = priced.length > 0 && !pending && !invalid && !exceedsStock;
+  const partial = priced.length < cartRows.length || selected.length < rows.length;
+  useEffect(() => {
+    onSummary?.(hasSubtotal ? { store, subtotal, partial } : null);
+  }, [onSummary, hasSubtotal, store, subtotal, partial]);
+  useEffect(() => () => onSummary?.(null), [onSummary]);
 
   async function makeLink() {
     setPending(true);
     setError('');
     try {
       const result = await send(store, 'cart', {
-        products: selected.map((row) => ({ id: row.id, q: Number(row.q) })),
+        products: [...cartQuantities].map(([id, q]) => ({ id, q })),
       });
       setLink(result.link);
     } catch (failure) {
@@ -268,7 +331,7 @@ export function StoreCart({ items, send }) {
         </div>}
       </>}
       <p><small>Проверьте фасовку и количество. Наличие по вашему адресу уточняется после перехода в магазин.</small></p>
-      {pending && <p role="status">Загружаем данные магазина…</p>}
+      {pending && <p role="status">{reviewing ? 'AI проверяет товары для каждой позиции…' : 'Загружаем данные магазина…'}</p>}
       {rows.map((row, index) => {
         const product = row.products.find((item) => item.id === row.id);
         return (
@@ -284,11 +347,11 @@ export function StoreCart({ items, send }) {
               {row.products.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select></label>
             {product && <label>Количество{product.unit === 'quanta' ?
-              (product.limit.step === 1 ? ` · по ${product.weightGrams} г` : ` · шаг ${product.limit.step}`)
+              (product.limit.step === 1 ? ` · по ${product.weightGrams} г` : ` · ${product.weightGrams} г за шаг ${product.limit.step}`)
               : product.unit ? `, ${product.unit}` : ''}
               <input type="number" value={row.q} min={product.limit?.min ?? (isLenta ? 1 : 0.01)}
                 max={product.limit?.max ?? (isLenta ? 1000000 : 40)} step={product.limit?.step ?? (isLenta ? 1 : 0.01)}
-                onChange={(event) => update(index, { q: event.target.value })} />
+                onChange={(event) => update(index, { q: event.target.value, quantityEdited: true })} />
             </label>}
             {product?.url && <a href={product.url} target="_blank" rel="noreferrer">Открыть товар</a>}
             {isLenta && selected.includes(row) && (
@@ -301,16 +364,18 @@ export function StoreCart({ items, send }) {
       })}
       {rows.length > 0 && <div className="plan-actions">
         <span>Выбрано {selected.length} из {rows.length}</span>
-        <button className="primary" type="button" disabled={pending || invalid || !selected.length}
+        <button className="primary" type="button" disabled={pending || invalid || exceedsStock || !selected.length}
           onClick={makeLink}>Создать ссылку на корзину</button>
       </div>}
       {isLenta && selected.length > 0 && <div className="cart-total">
         {priced.length > 0
-          ? <p><strong>{priced.length < selected.length ? 'Частичная сумма товаров' : 'Сумма выбранных товаров'} · {rubles.format(subtotal)}</strong></p>
+          ? <p><strong>{priced.length < cartRows.length ? 'Частичная сумма товаров' : 'Сумма выбранных товаров'} · {rubles.format(subtotal)}</strong></p>
           : <p>Сумма товаров недоступна.</p>}
-        {priced.length < selected.length && <p>Без цены: {selected.length - priced.length} из {selected.length} позиций.</p>}
+        {priced.length < cartRows.length && <p>Без цены: {cartRows.length - priced.length} из {cartRows.length} позиций.</p>}
+        {cartRows.length < selected.length && <small>Для одинаковых товаров количество упаковок рассчитано по суммарному весу или объёму.</small>}
         <small>По ценам выбранного магазина, без доставки и персональных скидок. Итог к оплате покажет Лента по ссылке на корзину.</small>
       </div>}
+      {exceedsStock && <p role="alert" className="error">Суммарное количество одного из товаров превышает доступный остаток или лимит магазина.</p>}
       {error && <p role="alert" className="error">{error}</p>}
       {link && <p><a href={link} target="_blank" rel="noreferrer">{isLenta ? 'Открыть корзину в Ленте' : 'Открыть корзину во ВкусВилле'}</a></p>}
     </section>

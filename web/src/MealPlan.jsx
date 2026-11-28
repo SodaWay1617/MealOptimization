@@ -25,6 +25,8 @@ export function MealPlan({ active, categories, tags, recipes, request, send, sen
   const [error, setError] = useState('');
   const [dirty, setDirty] = useState(false);
   const [saved, setSaved] = useState('');
+  const [cart, setCart] = useState(null);
+  const [savedCart, setSavedCart] = useState(null);
   const [showForm, setShowForm] = useState(false);
   const formSection = useRef(null);
   useEffect(() => {
@@ -50,7 +52,8 @@ export function MealPlan({ active, categories, tags, recipes, request, send, sen
       const result = await send({
         mode, start, end, people, slots: mode === 'ai' && !useSlots ? [] : slots,
         prompt, pantry: pantry.split(/[,\n]/).map((item) => item.trim()).filter(Boolean),
-        entries: plan?.entries ?? [],
+        entries: (plan?.entries ?? []).map(({ id, days, people, stocked }) => ({ id, days, people, stocked })),
+        cart: mode === 'save' && !dirty ? cart : null,
       });
       setPlan({ ...result, notices: mode === 'preview' || mode === 'save' ? plan?.notices ?? [] : result.notices });
       setStart(result.start);
@@ -58,6 +61,7 @@ export function MealPlan({ active, categories, tags, recipes, request, send, sen
       setPantry(result.pantry.join(', '));
       setDirty(false);
       setSaved(result.filename ?? '');
+      if (mode === 'save') setSavedCart(dirty ? null : cart);
     } catch (failure) {
       setError(failure.message);
     } finally {
@@ -141,11 +145,12 @@ export function MealPlan({ active, categories, tags, recipes, request, send, sen
           </>}
         </details>
         {!dirty && plan.shopping.totals.length > 0 && (
-          <StoreCart key={JSON.stringify(plan.shopping.totals)} items={plan.shopping.totals} send={sendStore} />
+          <StoreCart key={JSON.stringify(plan.shopping.totals)} items={plan.shopping.totals} send={sendStore} onSummary={setCart} />
         )}
         <div className="plan-actions">
           <button disabled={!!pending || !dirty} onClick={() => generate('preview')}>Пересчитать покупки</button>
-          <button className="primary" disabled={!!pending || !plan.entries.length || !!saved} onClick={() => generate('save')}>Сохранить в Obsidian</button>
+          <button className="primary" disabled={!!pending || !plan.entries.length || (!!saved && JSON.stringify(cart) === JSON.stringify(savedCart))}
+            onClick={() => generate('save')}>Сохранить в Obsidian</button>
         </div>
         {saved && <p role="status">Сохранено в «Планы питания» · {saved}</p>}
       </section>}

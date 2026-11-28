@@ -18,13 +18,16 @@ INGREDIENT_ALIASES = {
     "огурец свежий": "огурцы",
     "свежий огурец": "огурцы",
     "огурцы свежие": "огурцы",
-    "помидор": "помидоры",
-    "помидор свежий": "помидоры",
-    "свежий помидор": "помидоры",
-    "помидоры свежие": "помидоры",
-    "томат": "помидоры",
-    "томаты": "помидоры",
-    "томаты свежие": "помидоры",
+    "помидор": "томаты",
+    "помидоры": "томаты",
+    "помидор свежий": "томаты",
+    "свежий помидор": "томаты",
+    "помидоры свежие": "томаты",
+    "томат": "томаты",
+    "томаты свежие": "томаты",
+    "помидоры черри": "томаты черри",
+    "помидор черри": "томаты черри",
+    "томат черри": "томаты черри",
 }
 
 
@@ -65,7 +68,7 @@ def aggregate_ingredients(recipes: Iterable[StoredRecipe]) -> ShoppingList:
         for ingredient in recipe.recipe_payload["ingredients"]:
             raw_name = ingredient["name"]
             normalized_name = ingredient_key(raw_name)
-            display_name = raw_name.strip()
+            display_name = ingredient_spelling(raw_name)
             if " ".join(display_name.casefold().split()) in INGREDIENT_ALIASES:
                 display_name = normalized_name.capitalize() if display_name[:1].isupper() else normalized_name
             amount = ingredient["amount"]
@@ -127,8 +130,12 @@ def format_shopping_list(shopping_list: ShoppingList) -> Tuple[str, ...]:
     return tuple(lines)
 
 
+def ingredient_spelling(name: str) -> str:
+    return name.strip().replace("ё", "е").replace("Ё", "Е")
+
+
 def ingredient_key(name: str) -> str:
-    key = " ".join(name.casefold().split())
+    key = " ".join(ingredient_spelling(name).casefold().split())
     return INGREDIENT_ALIASES.get(key, key)
 
 

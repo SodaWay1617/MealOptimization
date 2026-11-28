@@ -6,6 +6,7 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 
 from app.config.categories import load_categories
+from app.config.ingredient_sections import load_ingredient_sections
 from app.scanner.scan import scan_recipes
 from app.sync.llm import LLMClient, LLMParseError, LLMSettings
 from app.web.catalog import category_directories, create_recipe, list_recipes, read_recipe
@@ -20,6 +21,8 @@ from app.web.recipe_tags import TAGS
 from app.web.stores import STORES, StoreError, cart_products, preferred_products
 from app.web.store_assistant import plan_search, rank_products
 from app.web.recipe_index import recipe_indexes
+from app.web.shopping_settings import register_shopping_settings
+from app.web.ingredient_search import search_ingredients
 
 
 def create_app() -> Flask:
@@ -27,6 +30,7 @@ def create_app() -> Flask:
     app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
     app.config["TRUSTED_HOSTS"] = ["localhost", "127.0.0.1", "[::1]"]
     project = Path(__file__).resolve().parents[2]
+    register_shopping_settings(app, project / "settings" / "shopping.sqlite")
     root = Path(os.environ.get("RECIPES_DIR", project.parent / "Питание" / "Рецепты")).resolve()
     assets = Path(os.environ.get("WEB_DIST", project.parent / "web" / "dist")).resolve()
     plans_dir = Path(os.environ.get("PLANS_DIR", root.parent / "Планы питания")).resolve()
@@ -133,7 +137,15 @@ def create_app() -> Flask:
                 raise ValueError("Выберите способ сборки плана.")
             result = assemble(recipes, payload)
             if mode == "save":
-                result["filename"] = save_plan(result, plans_dir)
+                cart = payload.get("cart")
+                if cart is not None:
+                    if (not isinstance(cart, dict) or not isinstance(cart.get("store"), str)
+                            or cart["store"] not in STORES or type(cart.get("subtotal")) not in (int, float)
+                            or not 0 <= cart["subtotal"] <= 100_000_000 or type(cart.get("partial")) is not bool):
+                        raise ValueError("Проверьте стоимость корзины.")
+                    cart = {**cart, "store": STORES[cart["store"]].name}
+                sections = load_ingredient_sections(project / "config" / "ingredient_sections.yaml")
+                result["filename"] = save_plan(result, plans_dir, sections, cart)
             return jsonify(dict(result, notices=notices))
         except ValueError as error:
             return jsonify(error=str(error)), 400
@@ -228,6 +240,9 @@ def create_app() -> Flask:
                 entry.path.read_bytes() if entry else None, payload.get("history"), payload.get("revision"),
                 LLMClient(LLMSettings.from_env()),
                 categories=labels if is_new else None,
+                find_ingredients=lambda queries: search_ingredients(
+                    list_recipes(root, categories, previews=False) if root.is_dir() else [], queries,
+                ),
             )
             if entry is not None and result["draft"] is not None:
                 current = read_recipe(entry.path, root, entry.category)
