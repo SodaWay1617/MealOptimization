@@ -26,6 +26,10 @@ def lenta_product_id(link):
 
 
 def unit_price(product, unit):
+    if product["unit"] == "quanta" and unit == "г":
+        per_kg = product.get("pricePerKg")
+        if type(per_kg) in (int, float) and isfinite(per_kg) and per_kg > 0:
+            return per_kg / 1000
     price = product.get("price")
     if type(price) not in (int, float) or not isfinite(price) or price <= 0:
         return None
@@ -71,13 +75,24 @@ def estimate_portion(store, ingredients, context, links=None):
         except StoreError:
             return dict(line, reason="unavailable")
         hint = re.search(r"[а-яёa-z]{3,}", query.casefold())
+        banana = query.casefold() in ("банан", "бананы")
         matches = [product for product in products if replacement or (
             (not hint or hint[0][:4] in product["name"].casefold())
             and (query != "томаты черри" or "черри" in product["name"].casefold())
+            and (not banana or re.match(r"^банан(?:ы)?(?:\s*,|$)", product["name"], re.I))
         )]
         if not matches:
             return dict(line, reason="not_found")
-        priced = [product for product in matches if type(product.get("price")) in (int, float) and product["price"] > 0]
+        priced = []
+        for product in matches:
+            if product["unit"] is None:
+                try:
+                    product = store.product_details(product["id"], context)
+                except StoreError:
+                    pass
+            if any(type(value) in (int, float) and isfinite(value) and value > 0
+                   for value in (product.get("price"), product.get("pricePerKg"))):
+                priced.append(product)
         if not priced:
             return dict(line, reason="no_price")
         prices = [price for product in priced if (price := unit_price(product, unit)) is not None]

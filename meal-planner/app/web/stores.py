@@ -169,6 +169,7 @@ class Lenta(StoreMcp):
         if type(weight) not in (int, float) or weight <= 0 or limit["step"] <= 0:
             raise StoreError("Лента не указала фасовку весового товара.")
         return {**product, "unit": "quanta", "weightGrams": weight,
+                "pricePerKg": item.get("pricePerKgRegular") if item.get("priceType") == "card" else item.get("pricePerKg"),
                 "limit": {key: limit[key] for key in ("min", "max", "step")}}
 
     def cart_link(self, products: list[dict]) -> str:
